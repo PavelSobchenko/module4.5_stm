@@ -21,6 +21,13 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdarg.h>
+
+#include "protocol/protocol.h"
+//#include "string.h"
 
 /* USER CODE END Includes */
 
@@ -59,6 +66,156 @@ static void MX_USART1_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void dbg(const char *fmt, ...) {
+	char buf[96];
+	va_list args;
+	va_start(args, fmt);
+	int n = vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+
+	if (n <= 0) return;
+	if (n >= (int)sizeof(buf)) n = sizeof(buf) - 1;
+	HAL_UART_Transmit(&huart1, (const uint8_t *)buf, n, 100);
+}
+
+static void dbg_hex(const char *name, const void *data, uint16_t len) {
+	const uint8_t *b = data;
+	dbg("%s [%u bytes]", name, len);
+	for (uint16_t i = 0; i < len; i++) {
+		if (i % 16 == 0) dbg("\r\n   ");
+		dbg(" %02X", b[i]);
+	}
+	dbg("\r\n");
+}
+
+static void dbg_request(const Request *r) {
+	dbg("\r\n--> %s count=%u\r\n",
+		r->cmd == CMD_GET_ALL ? "GET_ALL" :
+		r->cmd == CMD_GET_LAST ? "GET_LAST" : "UNKNOWN", r->count);
+}
+
+static void dbg_header(const ReplyHeader *h) {
+	dbg("<-- magic=%02X status=%s count=%u\r\n", h->magic,
+		h->status == ST_OK ? "OK" :
+		h->status == ST_BAD_REQUEST ? "BAD_REQUEST" :
+		h->status == ST_UNKNOWN_CMD ? "UNKNOWN_CMD" : "???", h->count);
+}
+
+static void dbg_records(const Record *r, int n) {
+	for (int i = 0; i < n; i++)
+		dbg("    [%d] t=%lu temp=%d mv=%d\r\n", i,
+			(unsigned long)r[i].time_ms, r[i].temperature,
+			(int)(r[i].voltage * 1000));
+}
+
+#define HISTORY_SIZE 10
+#define SPI_CHUNK 64
+
+static int wait_ready(const char *stage) {
+	HAL_Delay(1);
+	uint32_t t = HAL_GetTick();
+	while (HAL_GPIO_ReadPin(READY_GPIO_Port, READY_Pin) == GPIO_PIN_RESET)
+		if (HAL_GetTick() - t > 50) {
+			dbg("!!! READY timeout: %s\r\n", stage);
+			return 0;
+		}
+	return 1;
+}
+
+static void cs_low(void)  { HAL_GPIO_WritePin(SPI_CS_GPIO_Port, SPI_CS_Pin, GPIO_PIN_RESET); }
+static void cs_high(void) { HAL_GPIO_WritePin(SPI_CS_GPIO_Port, SPI_CS_Pin, GPIO_PIN_SET); }
+
+static int read_reply(Record *dst, uint8_t max) {
+	ReplyHeader hdr = {0};
+
+	HAL_StatusTypeDef st = HAL_SPI_Receive(&hspi1, (uint8_t *)&hdr, sizeof(hdr), 100);
+	if (st != HAL_OK) {
+		dbg("!!! header: SPI error, HAL status=%d\r\n", st);
+		return -1;
+	}
+
+	dbg_hex("RX header", &hdr, sizeof(hdr));
+	dbg_header(&hdr);
+
+	if (hdr.magic != REPLY_MAGIC) {
+		dbg("!!! header: bad magic, expected %02X, got %02X\r\n", REPLY_MAGIC, hdr.magic);
+		return -1;
+	}
+	uint8_t hdr_sum = checksum(&hdr, sizeof(hdr) - 1);
+	if (hdr.checksum != hdr_sum) {
+		dbg("!!! header: bad checksum, received %02X, calculated %02X\r\n", hdr.checksum, hdr_sum);
+		return -1;
+	}
+	if (hdr.status != ST_OK) {
+		dbg("!!! slave returned error status=%u\r\n", hdr.status);
+		return -1;
+	}
+	if (hdr.count > max) {
+		dbg("!!! too many records: count=%u, max=%u\r\n", hdr.count, max);
+		return -1;
+	}
+	if (hdr.count == 0) return 0;
+
+	uint16_t len = hdr.count * sizeof(Record);
+
+	uint8_t *p = (uint8_t *)dst;
+	uint16_t left = len;
+	uint16_t room = SPI_CHUNK - sizeof(hdr);
+
+	while(left > 0) {
+		if (room == 0) {
+			cs_high();
+			if (!wait_ready("next chunk")) return -1;
+			cs_low();
+			room = SPI_CHUNK;
+		}
+
+		uint16_t n = left < room ? left : room;
+		st = HAL_SPI_Receive(&hspi1, p, n, 100);
+		if (st != HAL_OK) {
+			dbg("!!! chunk: SPI error, HAL status=%d\r\n", st);
+			return -1;
+		}
+		dbg_hex("RX chunk", p, n);
+		p += n;
+		left -= n;
+		room -= n;
+	}
+
+	uint8_t data_sum = checksum(dst, len);
+	if (hdr.data_checksum != data_sum) {
+		dbg("!!! data: bad checksum, received %02X, calculated %02X\r\n", hdr.data_checksum, data_sum);
+		return -1;
+	}
+	return hdr.count;
+}
+
+int api_get(uint8_t cmd, uint8_t count, Record *dst, uint8_t max) {
+	Request req = { .magic = REQ_MAGIC, .cmd = cmd, .count = count };
+	req.checksum = checksum(&req, sizeof(req) - 1);
+
+	dbg_request(&req);
+	dbg_hex("TX request", &req, sizeof(req));
+
+	if (!wait_ready("before request")) return -1;
+	cs_low();
+	HAL_StatusTypeDef st = HAL_SPI_Transmit(&hspi1, (uint8_t *)&req, sizeof(req), 100);
+	cs_high();
+
+	if (st != HAL_OK) {
+		dbg("!!! request: SPI error, HAL status=%d\r\n", st);
+		return -1;
+	}
+
+	if (!wait_ready("before reply")) return -1;
+	cs_low();
+	int n = read_reply(dst, max);
+	cs_high();
+	return n;
+}
+
+static Record recs[HISTORY_SIZE];
+//static uint8_t records_head = 0;
 
 /* USER CODE END 0 */
 
@@ -99,8 +256,20 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+
   while (1)
   {
+
+//	  int n = api_get(CMD_GET_LAST, 1, &recs[records_head], 1);
+	  int n = api_get(CMD_GET_ALL, 0, recs, HISTORY_SIZE);
+	  dbg("result n=%d\r\n", n);
+	  dbg_records(recs, n);
+
+//	  if (n == 1) {
+//		  records_head = (records_head + 1) % HISTORY_SIZE;
+//	  }
+
+	  HAL_Delay(1000);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
